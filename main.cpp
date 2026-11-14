@@ -93,7 +93,12 @@ class wg_simulation {
 		int N_q;
 		int M;
 		double sigma = 0.0, sigma_offset = 0.05;
-
+		
+		// For variable y_mesh
+		double dy_coarse   = 200e-9; //0.2um  far-field y spacing; dy is the fine (active) spacing
+		double taper_sigma = 0.5e-6; //0.5um  Gaussian length of the fine -> coarse transition [m]
+		bool variable_y_mesh = false;
+		std::vector<double> dy_cell;     // cell height per y node (integration weights)
 		
 		bool write_files_out = true;
 		bool write_to_console = true;
@@ -116,6 +121,33 @@ class wg_simulation {
 			return p >= 1 && p <= M_x - 2 && q >= 1 && q <= M_y - 2;
 		}
 		
+		std::vector<double> build_y_edges(double y_min, double y_max,
+        const std::vector<std::pair<double,double>>& active) const
+		{
+			auto spacing = [&](double yy) {
+				double d = std::numeric_limits<double>::max();
+				for (const auto& iv : active) {
+					if (yy >= iv.first && yy <= iv.second) { d = 0.0; break; }
+					d = std::min(d, yy < iv.first ? iv.first - yy : yy - iv.second);
+				}
+				const double g = std::exp(-0.5 * (d / taper_sigma) * (d / taper_sigma));
+				return dy_coarse + (dy - dy_coarse) * g;
+			};
+
+			std::vector<double> edges{y_min};
+			double e = y_min;
+			while (e < y_max) {
+				double h = spacing(e);
+				h = spacing(e + 0.5 * h);          // midpoint correction
+				e += h;
+				edges.push_back(e);
+			}
+			// Rescale so the last edge lands exactly on y_max (shrinks cells by < h_coarse/L).
+			const double scale = (y_max - y_min) / (edges.back() - y_min);
+			for (double& v : edges) v = y_min + (v - y_min) * scale;
+			return edges;
+		}
+				
 		Eigen::SparseMatrix<double> assemble_matrix(int mode_type) {
 			
 			if (write_to_console == true)
@@ -377,12 +409,13 @@ class wg_simulation {
 				order.emplace_back(eigenvalues[i].real(), i);
 			std::sort(order.begin(), order.end(),
 					  [](const auto& a, const auto& b) { return a.first > b.first; });
-
+			
+			double n_max = *std::max_element(profile_n.begin(), profile_n.end());
 			std::cout << std::fixed << std::setprecision(6);
 			for (size_t m = 0; m < order.size(); ++m) {
 				const double neff2 = order[m].first;
 				const double neff  = (neff2 > 0.0) ? std::sqrt(neff2) : 0.0;
-				const bool guided  = (neff > profile_n[profile_n.size()-1] && neff < std::sqrt(sigma));
+				const bool guided  = (neff > profile_n[profile_n.size()-1] && neff < n_max);
 				//~ std::cout << "profile_y[]=" << profile_n[profile_n.size()-1] << "std::sqrt(sigma)=" << std::sqrt(sigma) << std::endl;
 				if(write_to_console == true) 
 					std::cout << "Mode " << string_mode_type[mode_type] << m + 1 << ": n_eff^2 = " << neff2
@@ -436,6 +469,14 @@ class wg_simulation {
 		
 		void set_dx(double dx_in) { mesh_initialisation(false); this->dx = dx_in; }
 		void set_dy(double dy_in) { mesh_initialisation(false); this->dy = dy_in; }
+		
+		void set_variable_y_mesh(double dy_fine_in, double dy_coarse_in, double taper_sigma_in) {
+			mesh_initialisation(false);
+			this->dy = dy_fine_in;
+			this->dy_coarse = dy_coarse_in;
+			this->taper_sigma = taper_sigma_in;
+			this->variable_y_mesh = true;
+		}
 		
 		void set_propagation_wavelength(double lambda_in) 
 		{
@@ -580,13 +621,13 @@ class wg_simulation {
 			}
 			
 			const double block_size_x = window_width_in;
-			const double block_size_y = std::abs(profile_y[0]-profile_y[profile_y.size()-1]); // Set to your actual vertical domain.
-			
+			const double block_size_y = std::abs(profile_y.front() - profile_y.back());
+
 			this->M_x = static_cast<int>(std::round(block_size_x / dx));
-			this->M_y = static_cast<int>(std::round(block_size_y / dy));
-			
+			// M_y is set below, once the y mesh exists
+
 			std::vector<std::vector<double>> spatial_pos(2);
-			std::vector<std::vector<double>> epsilon_r(this->M_x, std::vector<double>(this->M_y, 0.0));
+			std::vector<std::vector<double>> epsilon_r;      // sized later
 			
 			//~ const double dx = block_size_x / M_x;
 			//~ const double dy = block_size_y / M_y;
@@ -635,21 +676,62 @@ class wg_simulation {
 			// ---------------------------------------------------------
 			// Mesh coordinates: cell-centred
 			// ---------------------------------------------------------
-			std::vector<double> x(M_x), y(M_y);
-
+			std::vector<double> x(M_x);
 			for (int p = 0; p < M_x; ++p)
 				x[p] = -block_size_x / 2.0 + (p + 0.5) * dx;
 
-			for (int q = 0; q < M_y; ++q)
-				y[q] = -block_size_y / 2.0 + (q + 0.5) * dy;
+			if (profile_is_active.size() != profile_y.size())      // e.g. file-read path
+				profile_is_active.assign(profile_y.size(), 0);
 
-			// Ensure the output arrays have the required dimensions.
-			epsilon_r.assign(M_x, std::vector<double>(M_y));
+			// Active intervals from the (centred) profile: a segment is active if both ends are.
+			std::vector<std::pair<double,double>> active;
+			for (size_t i = 0; i + 1 < profile_y.size(); ++i) {
+				if (profile_is_active[i] && profile_is_active[i + 1] && profile_y[i + 1] > profile_y[i]) {
+					if (!active.empty() && profile_y[i] <= active.back().second + 1e-12)
+						active.back().second = profile_y[i + 1];
+					else
+						active.push_back({profile_y[i], profile_y[i + 1]});
+				}
+			}
+
+			const double y_top = profile_y.front();    // top edge of the window
+			std::vector<double> y;
+
+			if (variable_y_mesh && !active.empty()) {
+				if (dy_coarse < dy || taper_sigma <= 0.0)
+					throw std::invalid_argument("Need dy_coarse >= dy and taper_sigma > 0.");
+
+				const auto edges = build_y_edges(y_top, profile_y.back(), active);
+				y.resize(edges.size() - 1);
+				dy_cell.resize(y.size());
+				for (size_t q = 0; q < y.size(); ++q) {
+					y[q]       = 0.5 * (edges[q] + edges[q + 1]);
+					dy_cell[q] = edges[q + 1] - edges[q];
+				}
+			} else {
+				const int Ny = static_cast<int>(std::round(block_size_y / dy));
+				y.resize(Ny);
+				dy_cell.assign(Ny, dy);
+				for (int q = 0; q < Ny; ++q) y[q] = y_top + (q + 0.5) * dy;
+			}
+			this->M_y = static_cast<int>(y.size());
+
+			if (write_to_console) {
+				double r_max = 1.0;
+				for (size_t q = 0; q + 1 < dy_cell.size(); ++q)
+					r_max = std::max({r_max, dy_cell[q + 1] / dy_cell[q], dy_cell[q] / dy_cell[q + 1]});
+				std::cout << "y mesh: " << M_y << " nodes, max neighbour ratio " << r_max << std::endl;
+				if (r_max > 1.3) std::cerr << "Warning: y mesh grades quickly; increase taper_sigma.\n";
+			}
 
 			// ---------------------------------------------------------
 			// Build epsilon_r(x,y)
 			// ---------------------------------------------------------
-			std::vector<std::vector<int>> active_map(M_x, std::vector<int>(M_y, 0.0));			
+			this->M_y = static_cast<int>(y.size());
+
+			epsilon_r.assign(M_x, std::vector<double>(M_y, 0.0));          // <- make sure this exists
+			std::vector<std::vector<int>> active_map(M_x, std::vector<int>(M_y, 0));
+
 			for (int p = 0; p < M_x; ++p) {
 				for (int q = 0; q < M_y; ++q) {
 					const double n = interpolate(profile_n, y[q]);
@@ -764,15 +846,18 @@ class wg_simulation {
 			for (int p = 1; p <= M_x - 2; ++p) {
 				for (int q = 1; q <= M_y - 2; ++q) {
 					const int r = (p - 1) * Nq + (q - 1);          // same as index_of(p, q)
-					const double I = std::norm(mr.eigenvectors(r, col));   // |E|^2
+					const double I  = std::norm(mr.eigenvectors(r, col));
+					const double dA = dx * dy_cell[q];            // dx is constant; dy_cell from the mesh builder
 
-					P_total += I;
+					P_total += I * dA;
+					//~ if (in_active) P_active += I * dA;
+					//~ P_total += I;
 
 					bool in_active = (active_map[p][q] == 1);
 					if (rib_only && std::abs(spatial_pos[0][p]) > wg_width / 2.0)
 						in_active = false;
 
-					if (in_active) P_active += I;
+					if (in_active) P_active += I*dA;
 				}
 			}
 			return (P_total > 0.0) ? P_active / P_total : 0.0;
