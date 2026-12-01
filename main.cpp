@@ -863,41 +863,100 @@ class wg_simulation {
 			return (P_total > 0.0) ? P_active / P_total : 0.0;
 		}
 };
-	
-//~ int main(int argc, char* argv[])
-//~ {
-	//~ setvbuf(stdout, NULL, _IONBF, 0);
-	
-	//~ // Create simulation object.
-	//~ wg_simulation sim1;
-	
-	//~ // Arbitrary mesh initialiser (user can create their own)
-	//~ sim1.set_file_name_refractive_index_profile("IQE_n_profile.dat");
-	
-	//~ // Now I need to wrap this in PTG parameter code 
-	//~ //  wg_solver will interpolate linearly between nodes set here.
-	//~ //  y_input to EpiProfile does not need to be symmetric.
-	//~ //  Define air region first.
-	
-	//~ std::vector<double> external_y = {0.0e-6, 0.5e-6, 0.5e-6, 1.0e-6, 1.0e-6, 3.0e-6};
-	//~ std::vector<double> external_n = {1.0,    1.0,    1.44,   1.44,   3.0,    3.0};
-	
-	//~ EpiProfile epitaxy(external_y, external_n);
-	
-	//~ sim1.initialise_refractive_index_profile(epitaxy);
-	//~ sim1.initialise_rib_WG(1.85e-6, 2e-6, 10e-6, 300e-9);
-	
-	//~ // Threaded function sets up matrices in parallel and solves
-	//~ sim1.solve_modes();
-	
-	
-	//~ // New program operation:
-	//~ //  - Give an arbitrary QW / active region
-	//~ //  - Number of QWs
-	//~ //  - Define a cladding either side (simpler than file read in).
-	//~ //  - I think we should stick to keeping the wg_solver working
-	//~ //    from a refractive index profile vector.
-	//~ //  - To define the refractive index profile we need a seperate callable package.
 
-	//~ return 0;
-//~ }
+// EXAMPLE 1: READING FROM A FILE
+void example_1(){	
+	// Create simulation object.
+	wg_simulation sim1;
+		
+	// Import refractive index profile
+	sim1.set_file_name_refractive_index_profile("IQE_n_profile.dat");
+	
+	// Optional
+	// sim1.set_dx(0.1e-6);
+	// sim1.set_dy(1e-9);
+	// sim.set_propagation_wavelength(1550e-9);
+	
+	// Always initialise rib WG geomtery lastlast.
+	// input: etch depth, WG width, window width (simulation), dielectric thickness
+	sim1.initialise_rib_WG(1.85e-6, 2e-6, 10e-6, 300e-9);
+	
+	// Threaded function sets up all mode type matrices in parallel and solves
+	sim1.solve_modes();
+	
+	// .. Or 
+	sim1.E_TE();
+	
+	return;
+}
+
+// EXAMPLE 2: USING EPITAXY BUILDER
+void example_2(){
+	
+	// First Define an epi profile. This is done by specifiying nodes in growth plane.
+	// profile_y[] is the spatial co-ordinate nodes for the growth.
+	// profile_n[] is the spatial nodes for refracrtive index.
+	// profile_is_active marks out which region of the epitaxy is optically active.
+	//	The purpose of profile_is_active is to allow the user to arbitrarily define 
+	//  a variable y-mesh about optically active regions.
+	
+	std::vector<double> profile_y, profile_n;
+	std::vector<int> profile_is_active;
+	
+	// The wg_solver code will interpolate linearly between nodes. Therefore, if you
+	// want to define an abrupt interface you must duplicate node entries as follows:
+	
+	profile_y = {
+		0.0, // start
+		1.85e-6, // end of layer1 at y=1um
+		1.85e-6, // start of layer2 at y=1um
+		2.0e-6, // end of layer2 at y=2um
+		2.0e-6, // start of layer3 at y=2um
+		3.0e-6 // end of layer3 at 3um. 
+	};
+	
+	// This makes it really easy to define graded layers, since you just remove 
+	//  a starting or ending spatial node pair (in all epitaxy profile structures).
+	
+	profile_n = {
+		3.0, // start
+		3.0, // end of layer1 at y=1um
+		3.5, // start of layer2 at y=1um
+		3.5, // end of layer2 at y=2um
+		3.0, // start of layer3 at y=2um
+		3.0 // end of layer3 at 3um. 
+	};
+	
+	profile_is_active = {
+		0, // start
+		0, // end of layer1 at y=1um
+		1, // start of layer2 at y=1um
+		1, // end of layer2 at y=2um
+		0, // start of layer3 at y=2um
+		0 // end of layer3 at 3um. 
+	};
+	
+	EpiProfile epi(profile_y, profile_n, profile_is_active);
+	
+	// Create simulation object.
+	wg_simulation sim1;
+	sim1.set_variable_y_mesh(1e-9, 50e-9, 1.0e-6);
+	sim1.initialise_refractive_index_profile(epi);
+	sim1.initialise_rib_WG(1.85e-6-0.2e-6, 2e-6, 10e-6, 300e-9);
+	sim1.E_TE(); // Solve for E_TE modes
+	
+	// Solve for optical confinement factor.
+	double gamma = sim1.active_confinement(0, 0, true);   // E_TE, first mode
+	std::cout << "gamma_0_0 = " << gamma << std::endl;
+	
+	return;
+}
+	
+int main(int argc, char* argv[])
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	
+	example_2();
+
+	return 0;
+}
