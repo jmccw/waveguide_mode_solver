@@ -1,6 +1,11 @@
 // Jordan Walsh, Integrated Photonics
 // jordan.walsh@tyndall.ie
-// g++ -O2 -std=c++17 main.cpp -I/usr/include/eigen3 -Ispectra/include -fopenmp -o main
+//
+// Linux:
+// g++-16 -O2 -std=c++17 main.cpp -I/usr/include/eigen3 -Ispectra/include -fopenmp -o main
+//
+// macOS:
+// g++-16 -O2 -std=c++17 main.cpp -I/opt/homebrew/include/eigen3 -Ispectra/include -fopenmp -o main
 //
 // Semivectorial finite-difference mode solver
 // Ref: Kawano & Kitoh, "Introduction to Optical Waveguide Analysis", Ch. 4,
